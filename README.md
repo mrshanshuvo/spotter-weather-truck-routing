@@ -2,15 +2,17 @@
 
 Full-stack React + Django web app for the **Spotter Labs Full Stack Developer** assessment.
 
-> **Status:** M1–M4 complete and verified locally (Django tests, frontend production build, live OSRM + Open-Meteo integration, and headless Chrome E2E QA). M5 deployment configuration ready — not yet pushed or deployed.
+> **Status:** Deployed live and verified end-to-end.
+> - **Frontend (Vercel):** https://spotter-weather-truck-routing-weld.vercel.app
+> - **Backend (Render):** https://spotter-weather-truck-routing-api.onrender.com (health: `/api/health/`)
 
 ## Features Implemented
 
 ### Backend (`backend/`) — Django 5 + DRF + Gunicorn
-- Geocoding via Nominatim (plus direct `"lat, lon"` input) with 24h caching.
+- Geocoding via Nominatim (with automatic Photon fallback when cloud IPs are challenged, plus direct `"lat, lon"` input) with 24h caching.
 - 3-route generation via OSRM (`alternatives=3`) with deterministic perpendicular waypoint fallbacks when fewer than 3 alternatives are returned.
 - Polyline checkpoint sampling at `10` / `25` / `50` miles with proportional ETA calculation.
-- Batched Open-Meteo hourly forecast fetching (`forecast_days=4`, `wind_speed_10m` mph, `rain` in/hr, `snowfall` in/hr) for **every checkpoint location** (deduplicating only identical coordinates, batched in chunks of 40) aligned to **0–48h from departure UTC hour** with 30-min caching.
+- Batched Open-Meteo hourly forecast fetching (`forecast_days=4`, `wind_speed_10m` mph, `rain` in/hr, `snowfall` in/hr) for **every checkpoint location** (deduplicating only identical coordinates, batched in chunks of 40) aligned to **0–48h from departure UTC hour** with 30-min caching, plus automatic US NWS (`api.weather.gov`) gridpoint fallback if Open-Meteo returns HTTP `429` on shared cloud IPs.
 - Complete per-route `weather_series` table (`weather_sampled_points == checkpoint_count`) so **every checkpoint** scrubs dynamically across 0–48h using its own location's forecast.
 - Pure, tested risk classification and deterministic ranking engine (`routing/risk.py`).
 - Endpoints: `GET /api/health/` and `POST /api/routes/plan/` (DRF validation `400`, upstream errors `502`).
