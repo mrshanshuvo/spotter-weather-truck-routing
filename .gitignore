@@ -9,3 +9,5 @@ db.sqlite3
 fs-assessment-spotter.pdf
 qa_*.png
 *.log
+.vercel/
+frontend/.gitignore
