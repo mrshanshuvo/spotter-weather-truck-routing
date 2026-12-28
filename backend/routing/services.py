@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -17,9 +18,11 @@ EARTH_RADIUS_MILES = 3958.7613
 METERS_PER_MILE = 1609.344
 
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+PHOTON_URL = "https://photon.komoot.io/api/"
 OSRM_BASE_URL = "https://router.project-osrm.org/route/v1/driving"
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
-HTTP_HEADERS = {"User-Agent": "SpotterWeatherTruckRouting/1.0 (assessment)"}
+NWS_POINTS_URL = "https://api.weather.gov/points"
+HTTP_HEADERS = {"User-Agent": "SpotterWeatherTruckRouting/1.0 (https://github.com/mrshanshuvo/spotter-weather-truck-routing)"}
 WEATHER_BATCH_SIZE = 40
 FORECAST_HOURS = 49  # hours 0..48 inclusive relative to departure time
 FORECAST_DAYS = 4  # 96h UTC window so 0..48h from departure stays covered
@@ -64,6 +67,10 @@ def geocode_place(query: str) -> dict[str, Any]:
     if cached is not None:
         return cached
 
+    result: dict[str, Any] | None = None
+    last_exc: Exception | None = None
+
+    # Primary: Nominatim
     try:
         resp = requests.get(
             NOMINATIM_URL,
@@ -73,18 +80,50 @@ def geocode_place(query: str) -> dict[str, Any]:
         )
         resp.raise_for_status()
         payload = resp.json()
-    except requests.RequestException as exc:
-        raise ExternalServiceError(f"Geocoding service error for '{cleaned}': {exc}") from exc
+        if payload:
+            item = payload[0]
+            result = {
+                "lat": float(item["lat"]),
+                "lon": float(item["lon"]),
+                "display_name": item.get("display_name", cleaned),
+            }
+        else:
+            raise RoutePlanningError(f"Could not find location: '{cleaned}'")
+    except RoutePlanningError:
+        raise
+    except (requests.RequestException, ValueError) as exc:
+        last_exc = exc
 
-    if not payload:
-        raise RoutePlanningError(f"Could not find location: '{cleaned}'")
+    # Fallback: Photon (Komoot) — free no-key OSM geocoder, handles cloud IPs that Nominatim challenges
+    if result is None:
+        try:
+            resp = requests.get(
+                PHOTON_URL,
+                params={"q": cleaned, "limit": 1},
+                headers=HTTP_HEADERS,
+                timeout=10,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            features = payload.get("features") or []
+            if not features:
+                raise RoutePlanningError(f"Could not find location: '{cleaned}'")
+            feat = features[0]
+            lon, lat = feat["geometry"]["coordinates"][:2]
+            props = feat.get("properties") or {}
+            parts = [p for p in (props.get("name"), props.get("state"), props.get("country")) if p]
+            result = {
+                "lat": float(lat),
+                "lon": float(lon),
+                "display_name": ", ".join(parts) if parts else cleaned,
+            }
+        except RoutePlanningError:
+            raise
+        except (requests.RequestException, ValueError, KeyError, IndexError) as exc:
+            raise ExternalServiceError(
+                f"Geocoding service error for '{cleaned}': {last_exc or exc}"
+            ) from exc
 
-    item = payload[0]
-    result = {
-        "lat": float(item["lat"]),
-        "lon": float(item["lon"]),
-        "display_name": item.get("display_name", cleaned),
-    }
     cache.set(key, result, timeout=86400)
     return result
 
@@ -244,10 +283,86 @@ def _coord_dedup_key(lat: float, lon: float) -> tuple[float, float]:
     return (round(lat, 4), round(lon, 4))
 
 
+def _parse_iso_duration_hours(dur: str) -> int:
+    match = re.match(r"^P(?:(\d+)D)?(?:T(?:(\d+)H)?)?", dur or "")
+    if not match:
+        return 1
+    days = int(match.group(1) or 0)
+    hours = int(match.group(2) or 0)
+    return max(1, days * 24 + hours)
+
+
+def _expand_nws_series(values: list[dict[str, Any]], *, is_rate_total: bool, scale: float) -> dict[str, float]:
+    buckets: dict[str, float] = {}
+    for entry in values or []:
+        raw_time = entry.get("validTime") or ""
+        val = entry.get("value")
+        if "/" not in raw_time or val is None:
+            continue
+        ts_str, dur_str = raw_time.split("/", 1)
+        try:
+            dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00")).astimezone(timezone.utc)
+        except ValueError:
+            continue
+        hours = _parse_iso_duration_hours(dur_str)
+        hourly_val = (float(val) / hours if is_rate_total else float(val)) * scale
+        for h in range(hours):
+            iso_key = (dt + timedelta(hours=h)).strftime("%Y-%m-%dT%H:00")
+            buckets[iso_key] = hourly_val
+    return buckets
+
+
+def _fetch_nws_point_hourly(lat: float, lon: float) -> dict[str, Any]:
+    """Fetch real hourly wind/rain/snow from US NWS (api.weather.gov) as a free fallback for Open-Meteo 429s."""
+    pt_key = _cache_key("nws_grid_url", f"{lat:.2f},{lon:.2f}")
+    grid_url = cache.get(pt_key)
+    if not grid_url:
+        try:
+            resp = requests.get(f"{NWS_POINTS_URL}/{lat:.4f},{lon:.4f}", headers=HTTP_HEADERS, timeout=12)
+            resp.raise_for_status()
+            grid_url = resp.json()["properties"]["forecastGridData"]
+            cache.set(pt_key, grid_url, timeout=86400)
+        except (requests.RequestException, KeyError, ValueError) as exc:
+            raise ExternalServiceError(f"NWS points lookup error for ({lat:.4f}, {lon:.4f}): {exc}") from exc
+
+    grid_key = _cache_key("nws_grid_data", grid_url)
+    cached_series = cache.get(grid_key)
+    if cached_series is not None:
+        return cached_series
+
+    try:
+        resp = requests.get(grid_url, headers=HTTP_HEADERS, timeout=15)
+        resp.raise_for_status()
+        props = resp.json()["properties"]
+    except (requests.RequestException, KeyError, ValueError) as exc:
+        raise ExternalServiceError(f"NWS forecastGridData error for ({lat:.4f}, {lon:.4f}): {exc}") from exc
+
+    wind_map = _expand_nws_series((props.get("windSpeed") or {}).get("values") or [], is_rate_total=False, scale=0.621371)
+    rain_map = _expand_nws_series((props.get("quantitativePrecipitation") or {}).get("values") or [], is_rate_total=True, scale=0.0393701)
+    snow_map = _expand_nws_series((props.get("snowfallAmount") or {}).get("values") or [], is_rate_total=True, scale=0.0393701)
+
+    now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    # Cover from today 00:00 UTC through +4 days (matches Open-Meteo forecast_days=4)
+    start_utc = now_utc.replace(hour=0)
+    times = [(start_utc + timedelta(hours=h)).strftime("%Y-%m-%dT%H:00") for h in range(FORECAST_DAYS * 24)]
+    if not wind_map:
+        raise ExternalServiceError(f"Incomplete NWS hourly forecast returned for ({lat:.4f}, {lon:.4f}).")
+
+    parsed = {
+        "times": times,
+        "wind_mph": [wind_map.get(t, 0.0) for t in times],
+        "rain_in_hr": [rain_map.get(t, 0.0) for t in times],
+        "snow_in_hr": [snow_map.get(t, 0.0) for t in times],
+    }
+    cache.set(grid_key, parsed, timeout=1800)
+    return parsed
+
+
 def fetch_open_meteo_hourly(points: list[tuple[float, float]]) -> list[dict[str, Any]]:
     """Fetch 0..48h+ hourly wind (mph), rain (in/hr), snow (in/hr) for EVERY (lat, lon) point.
 
-    Batches requests in chunks of WEATHER_BATCH_SIZE and deduplicates identical coordinates.
+    Batches Open-Meteo requests in chunks of WEATHER_BATCH_SIZE and deduplicates identical coordinates.
+    Falls back to real US NWS (api.weather.gov) gridpoint forecasts if Open-Meteo returns 429 Too Many Requests.
     Raises ExternalServiceError if any upstream request fails or returns incomplete data.
     """
     if not points:
@@ -271,55 +386,70 @@ def fetch_open_meteo_hourly(points: list[tuple[float, float]]) -> list[dict[str,
         else:
             missing.append((dk, lat, lon, ck))
 
+    use_nws_fallback = False
     for start in range(0, len(missing), WEATHER_BATCH_SIZE):
         chunk = missing[start : start + WEATHER_BATCH_SIZE]
-        lats = ",".join(f"{lat:.4f}" for _, lat, _, _ in chunk)
-        lons = ",".join(f"{lon:.4f}" for _, _, lon, _ in chunk)
-        try:
-            resp = requests.get(
-                OPEN_METEO_URL,
-                params={
-                    "latitude": lats,
-                    "longitude": lons,
-                    "hourly": "wind_speed_10m,rain,snowfall",
-                    "wind_speed_unit": "mph",
-                    "precipitation_unit": "inch",
-                    "forecast_days": FORECAST_DAYS,
-                    "timezone": "UTC",
-                },
-                headers=HTTP_HEADERS,
-                timeout=20,
-            )
-            resp.raise_for_status()
-            payload = resp.json()
-        except requests.RequestException as exc:
-            raise ExternalServiceError(f"Open-Meteo weather API error: {exc}") from exc
-
-        items = payload if isinstance(payload, list) else [payload]
-        if len(items) != len(chunk):
-            raise ExternalServiceError(
-                f"Open-Meteo returned {len(items)} forecast items for {len(chunk)} requested coordinates."
-            )
-
-        for (dk, lat, lon, ck), item in zip(chunk, items):
-            hourly = item.get("hourly") or {}
-            times = list(hourly.get("time") or [])
-            winds = list(hourly.get("wind_speed_10m") or [])
-            rains = list(hourly.get("rain") or [])
-            snows = list(hourly.get("snowfall") or [])
-            if not times or len(winds) < len(times) or len(rains) < len(times) or len(snows) < len(times):
-                raise ExternalServiceError(
-                    f"Incomplete hourly weather forecast returned for ({lat:.4f}, {lon:.4f})."
+        if not use_nws_fallback:
+            lats = ",".join(f"{lat:.4f}" for _, lat, _, _ in chunk)
+            lons = ",".join(f"{lon:.4f}" for _, _, lon, _ in chunk)
+            try:
+                resp = requests.get(
+                    OPEN_METEO_URL,
+                    params={
+                        "latitude": lats,
+                        "longitude": lons,
+                        "hourly": "wind_speed_10m,rain,snowfall",
+                        "wind_speed_unit": "mph",
+                        "precipitation_unit": "inch",
+                        "forecast_days": FORECAST_DAYS,
+                        "timezone": "UTC",
+                    },
+                    headers=HTTP_HEADERS,
+                    timeout=20,
                 )
-            parsed = {
-                "times": times,
-                "wind_mph": [float(v) if v is not None else 0.0 for v in winds],
-                "rain_in_hr": [float(v) if v is not None else 0.0 for v in rains],
-                "snow_in_hr": [float(v) if v is not None else 0.0 for v in snows],
-            }
-            cache.set(ck, parsed, timeout=1800)
-            for idx in key_to_indices[dk]:
-                results[idx] = parsed
+                if resp.status_code == 429:
+                    use_nws_fallback = True
+                else:
+                    resp.raise_for_status()
+                    payload = resp.json()
+                    items = payload if isinstance(payload, list) else [payload]
+                    if len(items) != len(chunk):
+                        raise ExternalServiceError(
+                            f"Open-Meteo returned {len(items)} forecast items for {len(chunk)} requested coordinates."
+                        )
+                    for (dk, lat, lon, ck), item in zip(chunk, items):
+                        hourly = item.get("hourly") or {}
+                        times = list(hourly.get("time") or [])
+                        winds = list(hourly.get("wind_speed_10m") or [])
+                        rains = list(hourly.get("rain") or [])
+                        snows = list(hourly.get("snowfall") or [])
+                        if not times or len(winds) < len(times) or len(rains) < len(times) or len(snows) < len(times):
+                            raise ExternalServiceError(
+                                f"Incomplete hourly weather forecast returned for ({lat:.4f}, {lon:.4f})."
+                            )
+                        parsed = {
+                            "times": times,
+                            "wind_mph": [float(v) if v is not None else 0.0 for v in winds],
+                            "rain_in_hr": [float(v) if v is not None else 0.0 for v in rains],
+                            "snow_in_hr": [float(v) if v is not None else 0.0 for v in snows],
+                        }
+                        cache.set(ck, parsed, timeout=1800)
+                        for idx in key_to_indices[dk]:
+                            results[idx] = parsed
+                    continue
+            except requests.RequestException as exc:
+                raise ExternalServiceError(f"Open-Meteo weather API error: {exc}") from exc
+
+        # Fallback: US NWS (api.weather.gov) fetched concurrently with gridpoint caching
+        def _load(entry: tuple[tuple[float, float], float, float, str]) -> tuple[tuple[float, float], str, dict[str, Any]]:
+            dk_i, lat_i, lon_i, ck_i = entry
+            return dk_i, ck_i, _fetch_nws_point_hourly(lat_i, lon_i)
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for dk_i, ck_i, parsed_i in pool.map(_load, chunk):
+                cache.set(ck_i, parsed_i, timeout=1800)
+                for idx in key_to_indices[dk_i]:
+                    results[idx] = parsed_i
 
     if any(r is None for r in results):
         raise ExternalServiceError("One or more checkpoint weather forecasts could not be retrieved.")

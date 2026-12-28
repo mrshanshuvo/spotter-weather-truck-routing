@@ -317,3 +317,46 @@ class RoutePlanAPITests(SimpleTestCase):
         mock_get.side_effect = [bad]
         with self.assertRaises(ExternalServiceError):
             fetch_open_meteo_hourly([(41.0, -87.0), (42.0, -87.0)])
+
+    @patch("routing.services.requests.get")
+    def test_geocoder_falls_back_to_photon_on_nominatim_html_error(self, mock_get):
+        from routing.services import geocode_place
+
+        bad_nom = MagicMock()
+        bad_nom.raise_for_status.return_value = None
+        bad_nom.json.side_effect = ValueError("Expecting value: line 2 column 1 (char 1)")
+
+        ok_photon = MagicMock()
+        ok_photon.raise_for_status.return_value = None
+        ok_photon.json.return_value = {
+            "features": [
+                {
+                    "geometry": {"coordinates": [-104.9849, 39.7392]},
+                    "properties": {"name": "Denver", "state": "Colorado", "country": "United States"},
+                }
+            ]
+        }
+        mock_get.side_effect = [bad_nom, ok_photon]
+        res = geocode_place("Denver, CO")
+        self.assertAlmostEqual(res["lat"], 39.7392, places=4)
+        self.assertAlmostEqual(res["lon"], -104.9849, places=4)
+
+    @patch("routing.services._fetch_nws_point_hourly")
+    @patch("routing.services.requests.get")
+    def test_open_meteo_429_falls_back_to_nws(self, mock_get, mock_nws):
+        from routing.services import fetch_open_meteo_hourly
+
+        rate_limited = MagicMock()
+        rate_limited.status_code = 429
+        mock_get.return_value = rate_limited
+        nws_series = {
+            "times": ["2026-12-29T00:00", "2026-12-29T01:00"],
+            "wind_mph": [12.0, 14.0],
+            "rain_in_hr": [0.0, 0.0],
+            "snow_in_hr": [0.0, 0.0],
+        }
+        mock_nws.return_value = nws_series
+        out = fetch_open_meteo_hourly([(39.7392, -104.9903)])
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["wind_mph"], [12.0, 14.0])
+        mock_nws.assert_called_once()
